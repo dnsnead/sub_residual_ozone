@@ -1,0 +1,1233 @@
+---
+title: "low_ozone_virus_data_analysis"
+author: "Delaney Snead"
+date: "2026-11-16"
+output: html_document
+---
+
+# Import libraries
+```{r} 
+#install.packages("googledrive")
+#install.packages("dplyr")
+#install.packages("ggplot2")
+#install.packages("tidyverse")
+#install.packages("cowplot")
+#install.packages("stringr")
+#install.packages("lubridate")
+#install.packages("RColorBrewer")
+#install.packages("httpuv")
+#install.packages("plyr")
+#install.packages("plot3D")
+#install.packages("gridExtra")
+#install.packages("grid") 
+#install.packages("ggfortify")
+#install.packages("ggpubr")
+#install.packages("ggpattern")
+#install.packages("reshape2")
+#install.packages("flextable")
+#install.packages("patchwork")
+#install.packages("renv")
+#install.packages("survival")
+#install.packages("quantreg")
+#install.packages("rstudioapi")
+#install.packages("igraph")
+#install.packages("ggraph")
+#install.packages("randomForest")
+#install.packages("leaps")
+#install.packages("ggcorrplot")
+```
+
+# Open Libraries
+```{r} 
+library(googledrive)
+library(plyr)
+library(dplyr)
+library(ggplot2)
+library(cowplot)
+library(stringr)
+library(lubridate)
+library(RColorBrewer)
+library(tidyverse)
+library(ggpmisc)
+library(httpuv)
+library(readxl)
+library(plot3D)
+library(gridExtra)
+library(grid)
+library(ggfortify)
+library(ggpubr)
+library(ggpattern)
+library(reshape2)
+library(flextable)
+library(patchwork)
+library(renv) 
+library(survival)
+library(quantreg)
+library(rstudioapi)
+library(igraph) 
+library(ggraph) 
+library(randomForest) 
+library(leaps) 
+library(ggcorrplot) 
+```
+
+# Read in data
+```{r} 
+# Clear Global Environment 
+rm(list = ls(all.names = TRUE))
+
+# Select the working directory
+source_dir <- rstudioapi::selectDirectory(
+  caption = "Select the source directory"
+)
+
+# Change the working directory if a folder was selected
+if (!is.null(source_dir)) {
+  setwd(source_dir)
+}
+
+# Check the current working directory
+getwd()
+
+# Read in the Data
+loginac_DUV254_dif <- readxl::read_excel("Supplementary Information Datasheet.xlsx", sheet = "Summary", skip = 1) 
+Master_MS2_Virus = readxl::read_excel("Supplementary Information Datasheet.xlsx", sheet="Fig_2A")
+Master_CVB5_PhiX174 = readxl::read_excel("Supplementary Information Datasheet.xlsx", sheet="Fig_2B")
+Extracted_Data = readxl::read_excel("Supplementary Information Datasheet.xlsx", sheet="Fig_5")
+ozone_residual_sample <- readxl::read_excel("Supplementary Information Datasheet.xlsx", sheet = "Fig_S4")
+Prelim_Master_Stat = readxl::read_excel("Supplementary Information Datasheet.xlsx", sheet="Stat_S5")
+Prelim_Master_Bar = readxl::read_excel("Supplementary Information Datasheet.xlsx", sheet="Fig_S5")
+```
+
+# User-defined function to extract legends from ggplots
+```{r}
+extract_legend <- function(my_ggp) {
+  step1 <- ggplot_gtable(ggplot_build(my_ggp))
+  step2 <- which(sapply(step1$grobs, function(x) x$name) == "guide-box")
+  step3 <- step1$grobs[[step2]]
+  return(step3)
+}
+```
+
+# Functions for unpaired data analysis
+```{r}
+# For data that is outside the dynamic range (DR), LRV = log10(No/DNQ)).
+# DNQ = 0.5 * LOQ: Signal is detectable (above noise), but too low for accurate quantification (Detected, Not Quantifiable).
+# Limit of Quantification (LOQ): 3 plaques in 100 uL plated so 30 PFU/mL is the limit of detection for all plaque assays; 1 positive well for MPN method meaning 90.4 MPNCU/mL for the CVB5 tissue culture assay
+censor_mix_clean <- function (df) {
+  # Censor_Scenario:
+  # Scenario 1: All data at a given O3:TOC is inside the dynamic range (DR) 
+  # Scenario 2: Some data at a given O3:TOC exceeds the dynamic range (Mix)
+  # Scenario 3: All data at a given O3:TOC is above the dynamic range
+  for (i in 1:nrow(df)){
+    # Fix Mixed log inactivation LRV values 
+    if (df$Censor_Scenario[i] == "Mix" & df$DR_Exceeded[i] == "Y"){
+      if (df$Virus_Type[i] == "CVB5"){
+        df$LRV[i] <- df$LRV[i] - log10(0.5*90.4)
+      } else {
+        df$LRV[i] <- df$LRV[i] - log10((0.5*3*10))
+      }
+      df$Censor_Scenario[i] <- "Within Dynamic Range" # Want bars uncensored
+    } else if (df$Censor_Scenario[i] == "Mix" & df$DR_Exceeded[i] == "N"){
+      df$Censor_Scenario[i] <- "Within Dynamic Range"
+    }
+    
+    # Fix "Outside Dynamic Range" log inactivation values
+    if (df$Censor_Scenario[i] == "Outside Dynamic Range"){
+      if (df$Virus_Type[i] == "CVB5"){
+        df$LRV[i] <- df$LRV[i] - log10(0.5*90.4)
+      } else {
+        df$LRV[i] <- df$LRV[i] - log10((0.5*3*10))
+      }
+    }
+    
+    # Rename Censor Scenarios
+    if (df$Censor_Scenario[i] == "Within Dynamic Range"){
+      df$Censor_Scenario[i] <- "Uncensored"
+    } else if (df$Censor_Scenario[i] == "Outside Dynamic Range"){
+      df$Censor_Scenario[i] <- "Censored"
+    }
+  }
+  return(df)
+}
+
+# Determine the average log reduction value for each virus by O3:TOC for all WWTPs
+average_LRV <- function(df){
+  df_average <- ddply(df, .(Virus_Type, O3_TOC, Censor_Scenario), summarize,
+              Average_LRV = mean(LRV,na.rm = TRUE),
+              Stdev = sd(LRV,na.rm = TRUE),
+              Count = length(LRV))
+  return(df_average)
+}
+
+# Determine the average log reduction value for each virus by O3:TOC for each WWTP
+average_LRV_WWTP <- function(df){
+  df_average <- ddply(df, .(Sample_Location, Virus_Type, O3_TOC, Censor_Scenario), summarize,
+              Average_LRV = mean(LRV,na.rm = TRUE),
+              Stdev = sd(LRV,na.rm = TRUE),
+              Count = length(LRV))
+  return(df_average)
+}
+
+# Function to create errorbar data
+add_errorbars <- function(df) {
+  # Calculate error bars only when Count > 2 and data is not censored
+  calculate <- !is.na(df$Count) &
+               df$Count > 2 &
+               !is.na(df$Censor_Scenario) &
+               df$Censor_Scenario != "Censored"
+
+  df$Errorbar_U <- NA_real_
+  df$Errorbar_L <- NA_real_
+
+  df$Errorbar_U[calculate] <-
+    df$Average_LRV[calculate] + df$Stdev[calculate]
+
+  df$Errorbar_L[calculate] <-
+    pmax(
+      0,
+      df$Average_LRV[calculate] - df$Stdev[calculate]
+    )
+
+  df
+}
+
+# Function to create arrows indicating the data exceeds the dynamic range
+add_arrows <- function(df){
+  # Add arrow columns to dataframe for scenario 3 data. You need x and y values for arrow location 
+  df['DR_x'] <- NA # x location of data
+  df['DR_y'] <- NA # Lower bound of dynamic range
+  
+  # Add arrow data
+  for (i in 1:nrow(df)){
+    if (df$Censor_Scenario[i] == "Censored"){
+      df[i,'DR_x'] <- df$O3_TOC[i]
+      df[i,'DR_y'] <- df$Average_LRV[i]
+    }
+  }
+  return(df)
+}
+
+# Function to calculate dodged positions for arrows indicating log reduction values exceed the dynamic range
+arrow_DR_dodged_positions <- function(df, dw) {
+  # Calculate the total number of groups to be dodged at each x position
+  virus_order <- c("ΦX174", "CVB5", "MS2", "T4")
+  n_groups <- length(virus_order)
+
+  df %>%
+    mutate(
+      Virus_Type = factor(Virus_Type, levels = virus_order),
+      # Convert the x variable to numeric
+      x_numeric = as.numeric(DR_x), 
+      # Calculate the position of each group relative to the center of the dodge width
+      group_position = as.numeric(Virus_Type) - (n_groups + 1) / 2, 
+      # Calculate the final offset x and xend positions
+      # The dw (or dodge_width) controls the spacing
+      x_start_dodged = x_numeric + group_position * dw / n_groups,
+      x_end_dodged = x_start_dodged
+    )
+}
+
+# Function to calculate dodged positions for arrows indicating log reduction values exceed the dynamic range
+arrow_DR_dodged_positions_WWTP <- function(df, dw) {
+  df_dodged <- df %>% #df is a dataframe
+  # Convert the x variable to numeric
+  mutate(x_numeric = as.numeric(df$DR_x)) %>%
+  # Calculate the total number of groups to be dodged at each x position
+  group_by(df$DR_x) %>%
+  mutate(num_groups = n_distinct(df$Sample_Location)) %>%
+  ungroup() %>%
+  # Calculate the position of each group relative to the center of the dodge width
+  mutate(group_position = as.numeric(df$Sample_Location) - mean(1:n_distinct(df$Sample_Location))) %>%
+  # Calculate the final offset x and xend positions
+  # The dw (or dodge_width) controls the spacing
+  mutate(
+    x_start_dodged = x_numeric + (group_position * dw / num_groups),
+    x_end_dodged = x_numeric + (group_position * dw / num_groups) # xend is the same as x for parallel segments
+  )
+  return(df_dodged)
+}
+```
+
+# Functions for paired data analysis
+```{r}
+# MS2 paired experiments
+add_censor_paired_data <- function(df_censor){
+  df_censor['Censor_Scenario'] <- NA
+
+  # For loop to designate censorship scenario
+  for (i in 1:nrow(df_censor)){
+    if (df_censor$Other_Virus_LRV_Censored[i] != df_censor$MS2_LRV_Censored[i] | (df_censor$Other_Virus_LRV_Censored[i] == "Y" & df_censor$MS2_LRV_Censored[i] == "Y")){
+      df_censor$Censor_Scenario[i] <- "Censored"
+      
+      # Fix LRV Calc to use DNQ
+      if (df_censor$Other_Virus_LRV_Censored[i] == "Y"){
+        if (df_censor$Other_Virus[i] == "CVB5"){
+          df_censor$Other_Virus_LRV[i] <- df_censor$Other_Virus_LRV[i] - log10((0.5*90.4))
+        } else{
+          df_censor$Other_Virus_LRV[i] <- df_censor$Other_Virus_LRV[i] - log10((0.5*3*10))
+        }
+      } else if (df_censor$MS2_LRV_Censored[i] == "Y"){
+        df_censor$MS2_LRV[i] <- df_censor$MS2_LRV[i] - log10((0.5*3*10))
+      }
+      
+    } else {
+      df_censor$Censor_Scenario[i] <- "Uncensored"
+    }
+    }
+
+  return(df_censor)
+}
+
+# CVB5 paired experiments
+add_censor_CVB5_PhiX174_data <- function(df_censor){
+  df_censor['Censor_Scenario'] <- NA
+
+  # For loop to designate censorship scenario
+  for (i in 1:nrow(df_censor)){
+    if (df_censor$CVB5_LRV_Censored[i] != df_censor$PhiX174_LRV_Censored[i] | (df_censor$CVB5_LRV_Censored[i] == "Y" & df_censor$PhiX174_LRV_Censored[i] == "Y")){
+      df_censor$Censor_Scenario[i] <- "Censored"
+            
+      #Fix LRV Calc to use DNQ
+      if (df_censor$CVB5_LRV_Censored[i] == "Y"){
+        df_censor$CVB5_LRV[i] <- df_censor$CVB5_LRV[i] - log10((0.5*90.4))
+      } else if (df_censor$PhiX174_LRV_Censored[i] == "Y"){
+        df_censor$PhiX174_LRV[i] <- df_censor$PhiX174_LRV[i] - log10((0.5*3*10))
+      }
+      
+    } else {
+      df_censor$Censor_Scenario[i] <- "Uncensored"
+    }
+    }
+
+  return(df_censor)
+}
+```
+
+# Unpaired Data Analysis_____________________________________________________________________________
+```{r}
+# Isolate DR_Exceeded columns - Create arrow dataframes for plots
+arrows_loginac_DUV254_dif <- subset(loginac_DUV254_dif, select = c(Delta_UV254, O3_TOC, Initial_Ozone_Dose, LRV))
+
+# Rename added columns
+arrows_loginac_DUV254_dif <- rename(arrows_loginac_DUV254_dif,c('Delta_UV254_a'='Delta_UV254'))
+arrows_loginac_DUV254_dif <- rename(arrows_loginac_DUV254_dif,c('O3_TOC_a'='O3_TOC'))
+arrows_loginac_DUV254_dif <- rename(arrows_loginac_DUV254_dif,c('Initial_Ozone_Dose_a'='Initial_Ozone_Dose'))
+arrows_loginac_DUV254_dif <- rename(arrows_loginac_DUV254_dif,c('LRV_a'='LRV'))
+```
+
+# Manipulate DR_Exceeded dataframes to remove data when DR_Exceeded = N
+```{r}
+for (i in 1:nrow(loginac_DUV254_dif)){
+  if (loginac_DUV254_dif$DR_Exceeded[i] == "N"){
+    arrows_loginac_DUV254_dif$Delta_UV254_a[i] <- NA
+    arrows_loginac_DUV254_dif$LRV_a[i] <- NA
+    arrows_loginac_DUV254_dif$O3_TOC_a[i] <- NA
+    arrows_loginac_DUV254_dif$Initial_Ozone_Dose_a[i] <- NA
+  }
+}
+```
+
+# Combine arrows dataframe and normal dataframe
+```{r}
+loginac_DUV254_dif <- cbind(loginac_DUV254_dif,arrows_loginac_DUV254_dif)
+```
+
+# Plot O3:TOC vs Log Inactivation for All Viruses in AA
+```{r}
+# Make the DNQ correction if DR_Exceeded = Y 
+loginac_LRV_bar <- censor_mix_clean(loginac_DUV254_dif)
+
+# Subset AA Data
+loginac_AA <- subset(loginac_LRV_bar, Sample_Location == "AA")
+
+# Determine the average log reduction value for each virus by O3:TOC 
+Avg.Stdev_loginac_virus_AA <- average_LRV(loginac_AA)
+
+# Create errorbar data for averaged LRV data
+Avg.Stdev_loginac_virus_AA <- add_errorbars(Avg.Stdev_loginac_virus_AA)
+
+# Create arrows indicating the data exceeds the dynamic range for averaged LRV data
+Avg.Stdev_loginac_virus_AA <- add_arrows(Avg.Stdev_loginac_virus_AA)
+
+# Calculate arrow dodged positions for plotting 
+dodge_width <- 0.9 
+Avg.Stdev_loginac_virus_AA <- arrow_DR_dodged_positions(Avg.Stdev_loginac_virus_AA, dodge_width)
+
+# Order Virus bars in plot
+Avg.Stdev_loginac_virus_AA$Virus_Type <- factor(Avg.Stdev_loginac_virus_AA$Virus_Type, levels=c("ΦX174","CVB5","MS2","T4"))
+loginac_AA$Virus_Type <- factor(loginac_AA$Virus_Type, levels=c("ΦX174","CVB5","MS2","T4"))
+
+# Order Censor_Scenario bars in plot
+Avg.Stdev_loginac_virus_AA$Censor_Scenario <- factor(Avg.Stdev_loginac_virus_AA$Censor_Scenario, levels=c("Uncensored","Censored"))
+loginac_AA$Censor_Scenario <- factor(loginac_AA$Censor_Scenario, levels=c("Uncensored","Censored"))
+
+# Plot
+Fig1 <- ggplot(Avg.Stdev_loginac_virus_AA, aes(x = factor(O3_TOC), y = Average_LRV, fill = Virus_Type)) +
+  geom_col_pattern(aes(pattern = Censor_Scenario, alpha = Censor_Scenario), colour  = 'black',
+                   pattern_fill = "black", 
+                   pattern_density = 0.25,
+                   pattern_spacing = 0.02,
+                   position = position_dodge(dodge_width))+
+  geom_point(data = loginac_AA, 
+             aes(x = factor(O3_TOC), y = LRV, alpha = Censor_Scenario), colour  = 'black',
+             size = 4, show.legend = FALSE, position = position_dodge(dodge_width))+ 
+  geom_errorbar(aes(ymin = Errorbar_L, ymax = Errorbar_U),
+                width=.5,
+                position = position_dodge(dodge_width))+
+  geom_segment(aes(x = x_start_dodged + 3.6,
+                     xend = x_end_dodged + 3.6,
+                     yend = DR_y + 0.75),
+               linewidth = 1.5,
+               arrow = arrow(length = unit(0.3,"cm"))) +
+  theme_classic()+
+  xlab(bquote(bold(O[3]:TOC)))+
+  ylab(bquote(bold("Log Reduction")))+
+  ylim(0,8)+
+  labs(fill = "Virus", alpha = "Censorship Classification", pattern = "Censorship Classification")+ # Name legend by aesthetic
+  guides(color = "none")+ # Target the color legend for removal
+  scale_alpha_discrete(range = c(1, 0.5),
+                           labels = c("Uncensored","Censored"))+ #alpha values range between 0.5 - 1
+  scale_fill_manual(values=c(`ΦX174`="#21918c", `CVB5` = "#440154",`MS2`="#5ec962",`T4` = "#fde725"))+
+  scale_pattern_manual(values = c(`Censored` = "stripe", `Uncensored` = "none"))+
+  guides(pattern = guide_legend(override.aes = list(fill = "white")),
+         fill = guide_legend(override.aes = list(pattern = "none")))+
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+  theme(legend.title = element_blank())+
+  theme(legend.position = c(0.25, 0.75))+
+  theme(
+    # Add a black border around the entire legend box
+    legend.box.background = element_rect(color = "black", linewidth = 1),
+    # Set the main legend background to blank to avoid overlap
+    legend.background = element_blank(),
+    # Add a small margin around the box so it does not cut off text and symbols
+    legend.box.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+  )+
+  theme(text = element_text(size = 32, family = "sans"))+
+  theme(legend.text = element_text(size = 16))
+Fig1
+
+ggsave("Figure 1.png", plot = Fig1, scale = 1, width = 6, height = 6, units = "in", dpi = 600) 
+```
+
+# Isolate final log inactivation values for ΦX174 data and classify their censorship 
+```{r}
+# Isolate ΦX174 LRV data 
+PhiX174_loginac <- subset(loginac_DUV254_dif, Virus_Type == "ΦX174")
+PhiX174_loginac_LRV <- subset(loginac_LRV_bar, Virus_Type == "ΦX174")
+
+# Remove DR_Exceeded = Y data if Censor_Scenario = "Mix"
+PhiX174_loginac_LRV <- censor_mix_clean(PhiX174_loginac_LRV)
+
+# Average data
+PhiX174_loginac_LRV_avg <- average_LRV_WWTP(PhiX174_loginac_LRV)
+
+# Add errorbars
+PhiX174_loginac_LRV_avg <- add_errorbars(PhiX174_loginac_LRV_avg)
+
+# Create arrows indicating the data exceeds the dynamic range
+PhiX174_loginac_LRV_avg <- add_arrows(PhiX174_loginac_LRV_avg)
+```
+
+# Plot O3:TOC vs PhiX174 Log Inactivation for All WWTPs
+```{r}
+# Change WWTP names to Sample_Location 
+PhiX174_loginac_LRV_avg_holder <- PhiX174_loginac_LRV_avg
+PhiX174_loginac_LRV_avg_holder$Sample_Location <- as.character(PhiX174_loginac_LRV_avg_holder$Sample_Location)
+for (i in 1:nrow(PhiX174_loginac_LRV_avg_holder)){
+  if (as.character(PhiX174_loginac_LRV_avg_holder$Sample_Location[i]) == "AA"){
+    PhiX174_loginac_LRV_avg_holder$Sample_Location[i] <- "Plant A"
+  } else if (as.character(PhiX174_loginac_LRV_avg_holder$Sample_Location[i]) == "YCUA"){
+    PhiX174_loginac_LRV_avg_holder$Sample_Location[i] <- "Plant B"
+  } else if (as.character(PhiX174_loginac_LRV_avg_holder$Sample_Location[i]) == "NCWRP"){
+    PhiX174_loginac_LRV_avg_holder$Sample_Location[i] <- "Plant C"
+  } else if (as.character(PhiX174_loginac_LRV_avg_holder$Sample_Location[i]) == "HRSD"){
+    PhiX174_loginac_LRV_avg_holder$Sample_Location[i] <- "Plant D"
+  }
+}
+PhiX174_loginac_LRV_holder <- PhiX174_loginac_LRV #For geom_point()
+PhiX174_loginac_LRV_holder$Sample_Location <- as.character(PhiX174_loginac_LRV_holder$Sample_Location)
+for (i in 1:nrow(PhiX174_loginac_LRV_holder)){
+  if (as.character(PhiX174_loginac_LRV_holder$Sample_Location[i]) == "AA"){
+    PhiX174_loginac_LRV_holder$Sample_Location[i] <- "Plant A"
+  } else if (as.character(PhiX174_loginac_LRV_holder$Sample_Location[i]) == "YCUA"){
+    PhiX174_loginac_LRV_holder$Sample_Location[i] <- "Plant B"
+  } else if (as.character(PhiX174_loginac_LRV_holder$Sample_Location[i]) == "NCWRP"){
+    PhiX174_loginac_LRV_holder$Sample_Location[i] <- "Plant C"
+  } else if (as.character(PhiX174_loginac_LRV_holder$Sample_Location[i]) == "HRSD"){
+    PhiX174_loginac_LRV_holder$Sample_Location[i] <- "Plant D"
+  }
+}
+
+# Order WWTPs in plot
+PhiX174_loginac_LRV_avg_holder$Sample_Location <- as.factor(PhiX174_loginac_LRV_avg_holder$Sample_Location)
+PhiX174_loginac_LRV_avg_holder$Sample_Location <- factor(PhiX174_loginac_LRV_avg_holder$Sample_Location, levels=c("Plant A","Plant B","Plant C","Plant D"))
+PhiX174_loginac_LRV_holder$Sample_Location <- as.factor(PhiX174_loginac_LRV_holder$Sample_Location)
+PhiX174_loginac_LRV_holder$Sample_Location <- factor(PhiX174_loginac_LRV_holder$Sample_Location, levels=c("Plant A","Plant B","Plant C","Plant D"))
+
+# Order Censor_Scenario bars in plot
+PhiX174_loginac_LRV_avg_holder$Censor_Scenario <- factor(PhiX174_loginac_LRV_avg_holder$Censor_Scenario, levels=c("Uncensored","Censored"))
+PhiX174_loginac_LRV_holder$Censor_Scenario <- factor(PhiX174_loginac_LRV_holder$Censor_Scenario, levels=c("Uncensored","Censored"))
+
+# Calculate arrow dodged positions for plotting 
+dodge_width <- 0.9 
+PhiX174_loginac_LRV_avg_holder <- arrow_DR_dodged_positions_WWTP(PhiX174_loginac_LRV_avg_holder, dodge_width)
+
+# Plot
+Fig_PhiX174_plot <- ggplot(PhiX174_loginac_LRV_avg_holder, aes(x = factor(O3_TOC), 
+                                                               y = Average_LRV, 
+                                                               group = Sample_Location)) +
+  geom_col_pattern(aes(pattern = Sample_Location), colour  = 'black', fill = "#21918c",
+                   pattern_fill = "black", 
+                   pattern_density = 0.25,
+                   pattern_spacing = 0.02,
+                   position = position_dodge(dodge_width))+
+  geom_point(data = PhiX174_loginac_LRV_holder, 
+             aes(x = factor(O3_TOC), y = LRV, alpha = Censor_Scenario), colour  = 'black',
+             size = 4, show.legend = FALSE, position = position_dodge(dodge_width))+ 
+  geom_errorbar(aes(ymin = Errorbar_L, ymax = Errorbar_U, group = Sample_Location),
+                width=.5,
+                position = position_dodge(dodge_width))+
+  geom_segment(aes(x = x_start_dodged + 3.6, 
+                     xend = x_end_dodged + 3.6,
+                     yend = DR_y + 0.75),
+               linewidth = 1.5,
+               arrow = arrow(length = unit(0.3,"cm")),
+               position = position_dodge(dodge_width)) +
+  theme_classic()+
+  xlab(bquote(bold(O[3]:TOC)))+
+  ylab(bquote(bold("ΦX174 Log Reduction")))+
+  ylim(0,6)+
+  scale_pattern_manual(values = c(`Plant A` = "none",`Plant B` = "stripe", `Plant C` = "weave", `Plant D` = "circle"))+
+  scale_alpha_discrete(range = c(1, 0.5),
+                           labels = c("Uncensored","Censored"))+ #alpha values range between 0.5 - 1
+  guides(pattern = guide_legend(override.aes = list(fill = "white")),
+         fill = guide_legend(override.aes = list(pattern = "none")))+
+  guides(fill = "color")+ # Target the fill legend for removal
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+  theme(legend.title = element_blank())+
+  theme(legend.position = c(0.25, 0.75))+
+  theme(
+    # Add a black border around the entire legend box
+    legend.box.background = element_rect(color = "black", linewidth = 1),
+    # Set the main legend background to blank to avoid overlap
+    legend.background = element_blank(),
+    # Add a small margin around the box so it does not cut off text and symbols
+    legend.box.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+  )+
+  theme(text = element_text(size = 32, family = "sans"))+
+  theme(legend.text = element_text(size = 16))
+Fig_PhiX174_plot
+
+ggsave("Figure 3.png", plot = Fig_PhiX174_plot, scale = 1, width = 6, height = 6, units = "in", dpi = 600)
+```
+
+# Paired Data Analysis_______________________________________________________________________________
+# Clean MS2 LRV vs Other Virus LRV Data (Only AA) & Extract Legend
+```{r}
+# Censor data
+MS2_paired_data_censored <- add_censor_paired_data(Master_MS2_Virus)
+
+# MS2 LRV vs Other Virus LRV (Only AA) Plot
+ggp1_V_Master_MS2_Virus <- ggplot(MS2_paired_data_censored, aes(x= MS2_LRV, y = Other_Virus_LRV, fill = Other_Virus, shape = Other_Virus, alpha = Censor_Scenario)) +
+  geom_point(colour = "black", size = 8)+
+  geom_abline(intercept = 0, slope = 1, color = "black", linetype = "dashed", linewidth = 3)+
+  theme_classic()+
+  xlab(bquote(bold("MS2 Log Reduction")))+
+  ylab(bquote(bold("Other Virus Log Reduction")))+
+  ylim(0,8)+
+  xlim(0,8)+
+  labs(shape="Virus Type", fill ="Virus Type")+ # Name legend by aesthetic
+  guides(color = "none", alpha = "none")+ # Target the fill legend for removal
+  scale_shape_manual(values = c(21,23,24))+  
+  scale_fill_manual(values=c(`ΦX174`="#21918c", `CVB5` = "#440154",`MS2`="#5ec962",`T4` = "#fde725"))+
+  scale_alpha_discrete(range = c(0.3, 1),
+                           labels = c("Censored", "Uncensored"))+
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+  theme(legend.title = element_blank())+
+  theme(legend.position = c(0.25, 0.75))+
+  theme(
+    # Add a black border around the entire legend box
+    legend.box.background = element_rect(color = "black", linewidth = 1),
+    # Set the main legend background to blank to avoid overlap
+    legend.background = element_blank(),
+    # Add a small margin around the box so it does not cut off text and symbols
+    legend.box.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+  )+
+  theme(text = element_text(size = 32, family = "sans"))+
+  theme(legend.text = element_text(size = 32))
+
+# Extract Legend
+shared_legend_AAWTP <- extract_legend(ggp1_V_Master_MS2_Virus)
+```
+
+# Clean CVB5 LRV vs ΦX174 LRV Data
+```{r}
+# Censor data
+CVB5_PhiX174_paired_data_censored <- add_censor_CVB5_PhiX174_data(Master_CVB5_PhiX174)
+
+# Replace Sample_Location with Plant ID
+for (i in 1:nrow(CVB5_PhiX174_paired_data_censored)){
+  if (CVB5_PhiX174_paired_data_censored$Sample_Location[i] == "YCUA"){
+    CVB5_PhiX174_paired_data_censored$Sample_Location[i] <- "Plant B"
+  } else if (CVB5_PhiX174_paired_data_censored$Sample_Location[i] == "AA"){
+    CVB5_PhiX174_paired_data_censored$Sample_Location[i] <- "Plant A"
+  }
+}
+```
+
+# Make a grid plot (for log inactivation comparisons virus type in AA): 
+```{r}
+# MS2 LRV vs Other Virus LRV (Only AA) Plot
+ggp1_V_Master_MS2_Virus <- ggplot(MS2_paired_data_censored, aes(x= MS2_LRV, y = Other_Virus_LRV, fill = Other_Virus, shape = Other_Virus, alpha = Censor_Scenario)) +
+  geom_point(colour = "black", size = 8)+
+  geom_abline(intercept = 0, slope = 1, color = "black", linetype = "dashed", linewidth = 3)+
+  theme_classic()+
+  xlab(bquote(bold("MS2 Log Reduction")))+
+  ylab(bquote(bold("Other Virus Log Reduction")))+
+  ylim(0,8)+
+  xlim(0,8)+
+  labs(shape="Virus Type", fill ="Virus Type")+ # Name legend by aesthetic
+  guides(color = "none", alpha = "none")+ 
+  scale_shape_manual(values = c(21,23,24))+  
+  scale_fill_manual(values=c(`ΦX174`="#21918c", `CVB5` = "#440154",`MS2`="#5ec962",`T4` = "#fde725"))+
+  scale_alpha_discrete(range = c(0.3, 1),
+                           labels = c("Censored", "Uncensored"))+
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+    theme(legend.title = element_blank())+
+  theme(legend.position = c(0.25, 0.75))+
+  theme(
+    # Add a black border around the entire legend box
+    legend.box.background = element_rect(color = "black", linewidth = 1),
+    # Set the main legend background to blank to avoid overlap
+    legend.background = element_blank(),
+    # Add a small margin around the box so it does not cut off text and symbols
+    legend.box.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+  )+
+  theme(text = element_text(size = 32, family = "sans"))+
+  theme(legend.text = element_text(size = 32))
+
+# CVB5 LRV vs ΦX174 LRV Plot
+ggp1_V_CVB5_PhiX174 <- ggplot(CVB5_PhiX174_paired_data_censored, aes(x= PhiX174_LRV, y = CVB5_LRV, alpha = Censor_Scenario)) +
+  geom_point(aes(fill = Sample_Location), shape = 21, colour = "black", size = 8)+
+  geom_abline(intercept = 0, slope = 1, color = "black", linetype = "dashed", linewidth = 3)+
+  theme_classic()+
+  xlab(bquote(bold("ΦX174 Log Reduction")))+
+  ylab(bquote(bold("CVB5 Log Reduction")))+
+  ylim(0,7)+
+  xlim(0,7)+
+  guides(color = "none", alpha = "none")+ # Target the fill legend for removal
+  scale_alpha_discrete(range = c(0.3, 1),
+                           labels = c("Censored", "Uncensored"))+
+  scale_fill_manual(values=c(`Plant B` = "#9FE9E5", `Plant A` = "#21918c"))+
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+  theme(legend.title = element_blank())+
+  theme(legend.position = c(0.25, 0.75))+
+  theme(
+    # Add a black border around the entire legend box
+    legend.box.background = element_rect(color = "black", linewidth = 1),
+    # Set the main legend background to blank to avoid overlap
+    legend.background = element_blank(),
+    # Add a small margin around the box so it does not cut off text and symbols
+    legend.box.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+  )+
+  theme(text = element_text(size = 32, family = "sans"))+
+  theme(legend.text = element_text(size = 32))
+
+# Add plot labels
+labeled_LRV_AA <- arrangeGrob(ggp1_V_Master_MS2_Virus, top = textGrob("(A)", x = unit(0, "npc"), y = unit(1, "npc"), just = c("left", "top"), gp = gpar(fontsize = 40, fontface = "bold", fontfamily = "sans")))
+labeled_LRV_AA_CVB5 <- arrangeGrob(ggp1_V_CVB5_PhiX174, top = textGrob("(B)", x = unit(0, "npc"), y = unit(1, "npc"), just = c("left", "top"), gp = gpar(fontsize = 40, fontface = "bold", fontfamily = "sans")))
+
+# Define the layout matrix
+layout_matrix <- rbind(c(1, 2), # p1 in position 1, p2 in position 2
+                       c(3, 3)) # common_legend spans positions 3 and 3 (second row)
+
+# Combine plot in a grid
+gridplot_AA <- grid.arrange(arrangeGrob(labeled_LRV_AA, labeled_LRV_AA_CVB5, ncol = 2), heights = c(9, 0), widths = c(9,1)) 
+
+ggsave("Figure 2.png", plot = gridplot_AA, scale = 1, width = 18, height = 9, units = "in", dpi = 600) 
+```
+
+# Linear regression analysis_________________________________________________________________________
+# Calculate 90th percentile values
+```{r}
+# Isolate PhiX174 data
+PhiX174_loginac_DUV254_dif <- subset(loginac_DUV254_dif, Virus_Type == "ΦX174")
+PhiX174_loginac_DUV254_dif_cen <- PhiX174_loginac_DUV254_dif
+
+# Remove Negative DUV254 data
+PhiX174_loginac_DUV254_dif_cen <- subset(PhiX174_loginac_DUV254_dif_cen, Delta_UV254 >= 0)
+
+# Change Censor_Scenario
+for (i in 1:nrow(PhiX174_loginac_DUV254_dif_cen)){
+  if (PhiX174_loginac_DUV254_dif_cen$Censor_Scenario[i] == "Within Dynamic Range"){
+    PhiX174_loginac_DUV254_dif_cen$Censor_Scenario[i] <- "Uncensored"
+  } else{
+    PhiX174_loginac_DUV254_dif_cen$Censor_Scenario[i] <- "Censored"
+  }
+}
+
+# Only model uncensored data but plot censored and uncensored data (lm(y ~ x)) - DUV254
+model_loginac_DUV254 <- lm(LRV ~ Delta_UV254, data = PhiX174_loginac_DUV254_dif_cen, subset = Censor_Scenario == "Uncensored")
+r_squared_loginac_DUV254 <- summary(model_loginac_DUV254)$r.squared
+model_loginac_DUV254_intercept <- model_loginac_DUV254$coefficients["(Intercept)"]
+model_loginac_DUV254_slope <- model_loginac_DUV254$coefficients["Delta_UV254"]
+
+# Only model uncensored data but plot censored and uncensored data (lm(y ~ x)) - O3_TOC
+model_loginac_O3_TOC <- lm(LRV ~ as.numeric(O3_TOC), data = PhiX174_loginac_DUV254_dif_cen, subset = Censor_Scenario == "Uncensored")
+r_squared_loginac_O3_TOC <- summary(model_loginac_O3_TOC)$r.squared
+model_loginac_O3_TOC_intercept <- model_loginac_O3_TOC$coefficients["(Intercept)"]
+model_loginac_O3_TOC_slope <- model_loginac_O3_TOC$coefficients["as.numeric(O3_TOC)"]
+
+# Create a new data frame for 90th percentile predicted values
+new_data_loginac_DUV254_dif <- loginac_DUV254_dif
+new_data_loginac_O3_TOC_dif <- loginac_DUV254_dif
+
+# Calculate 90% prediction intervals
+predictions_DUV254_90th <- data.frame(predict(model_loginac_DUV254, newdata = new_data_loginac_DUV254_dif, interval = "prediction", level = 0.90))
+predictions_O3_TOC_90th <- data.frame(predict(model_loginac_O3_TOC, newdata = new_data_loginac_O3_TOC_dif, interval = "prediction", level = 0.90))
+
+# The 'predictions' dataframe has 3 columns:
+# fit: the predicted mean value
+# lwr: the lower 90% prediction bound
+# upr: the upper 90% prediction bound
+
+# Prediction Intervals and Percentiles:
+# A prediction interval is designed to capture a certain percentage of future observations. For a 90% prediction interval, you are looking for a range that contains 90% of the probable values.
+
+# Two-Sided Interval:
+# Prediction intervals are typically two-sided, meaning they cut off an equal amount of probability from both tails of the distribution.
+
+# Calculating the Percentiles:
+# To achieve a 90% interval, you need to leave 5% in the lower tail and 5% in the upper tail.
+# The lower bound (lwr) of a 90% prediction interval will correspond to the 5th percentile.
+# The upper bound (upr) of a 90% prediction interval will correspond to the 95th percentile (100% - 5%).
+# If you were to request a 95% prediction interval, then the upper bound would  be at the 97.5th percentile (100% - 2.5%), and the lower bound at the 2.5th percentile.
+
+# Rename columns
+predictions_DUV254_90th <- rename(predictions_DUV254_90th,c('p90_UV254'='fit'))
+predictions_DUV254_90th <- rename(predictions_DUV254_90th,c('p90_lwr_UV254'='lwr'))
+predictions_DUV254_90th <- rename(predictions_DUV254_90th,c('p90_upr_UV254'='upr'))
+
+predictions_O3_TOC_90th <- rename(predictions_O3_TOC_90th,c('p90_O3_TOC'='fit'))
+predictions_O3_TOC_90th <- rename(predictions_O3_TOC_90th,c('p90_lwr_O3_TOC'='lwr'))
+predictions_O3_TOC_90th <- rename(predictions_O3_TOC_90th,c('p90_upr_O3_TOC'='upr'))
+
+# Add prediction data to new_data_loginac_DUV254_dif
+new_data_loginac_DUV254_dif <- cbind(new_data_loginac_DUV254_dif, predictions_DUV254_90th)
+new_data_loginac_O3_TOC_dif <- cbind(new_data_loginac_O3_TOC_dif, predictions_O3_TOC_90th)
+```
+
+# Create polygon of upper and lower 90th percentile prediction values for DUV254 single-parameter surrogate linear regression
+```{r}
+# Subset data
+loginac_DUV254_polygon_top <- subset(new_data_loginac_DUV254_dif, O3_TOC < 0.5)
+loginac_DUV254_polygon_top <- loginac_DUV254_polygon_top[, c("Delta_UV254", "p90_upr_UV254")]
+loginac_DUV254_polygon_bottom <- subset(new_data_loginac_DUV254_dif, O3_TOC < 0.5)
+loginac_DUV254_polygon_bottom <- loginac_DUV254_polygon_bottom[, c("Delta_UV254", "p90_lwr_UV254")]
+
+# Order data by ΔUV254
+loginac_DUV254_polygon_top <- loginac_DUV254_polygon_top[order(loginac_DUV254_polygon_top$Delta_UV254),] #least to greatest
+loginac_DUV254_polygon_bottom <- loginac_DUV254_polygon_bottom[order(-loginac_DUV254_polygon_bottom$Delta_UV254),] #greatest to least
+
+# Remove negative ΔUV254 values
+loginac_DUV254_polygon_top <- subset(loginac_DUV254_polygon_top, Delta_UV254 > 0)
+loginac_DUV254_polygon_bottom <- subset(loginac_DUV254_polygon_bottom, Delta_UV254 > 0)
+
+# Rename boundary columns
+loginac_DUV254_polygon_top <- rename(loginac_DUV254_polygon_top, c('Boundary' = 'p90_upr_UV254')) 
+loginac_DUV254_polygon_bottom <- rename(loginac_DUV254_polygon_bottom, c('Boundary' = 'p90_lwr_UV254')) 
+
+# Isolate and add intercepts from upper and lower 90th percentile prediction values
+# Upper boundary (y-intercept where x = 0) (lm(y ~ x))
+model_upper <- lm(Boundary ~ Delta_UV254, data = loginac_DUV254_polygon_top) # Create a linear model
+upr_coefficients <- coef(model_upper) # Extract coefficients
+upr_y_intercept <- upr_coefficients["(Intercept)"] # Access the y-intercept
+
+# Lower boundary (x-intercept where y = 0)
+model_lower <- lm(Boundary ~ Delta_UV254, data = loginac_DUV254_polygon_bottom) # Create a linear model
+lwr_coefficients <- coef(model_lower) # Extract coefficients
+lwr_y_intercept <- lwr_coefficients["(Intercept)"] # Access the y-intercept
+lwr_y_intercept <- lwr_y_intercept[["(Intercept)"]] # Extract the list element
+lwr_slope <- lwr_coefficients["Delta_UV254"] # Access the slope
+lwr_slope <- lwr_slope[["Delta_UV254"]] # Extract the list element
+lwr_x_0 <- (-1*lwr_y_intercept)/lwr_slope # Find x-intercept where y = 0
+
+# Create (0, 0), (0, intercept), and (intercept, 0)
+new_0_0_row <- data.frame(Delta_UV254 = 0, Boundary = 0)
+new_0_intercept_row <- data.frame(Delta_UV254 = 0, Boundary = upr_y_intercept)
+new_intercept_0_row <- data.frame(Delta_UV254 = lwr_x_0, Boundary = 0)
+
+# Isolate first row of loginac_DUV254_polygon_top
+endpoint <- loginac_DUV254_polygon_top[1,]
+
+# Create polygon boundary dataframe
+boundary_DUV254_polygon <- rbind(loginac_DUV254_polygon_top, loginac_DUV254_polygon_bottom)
+
+# Reset row names to default
+row.names(boundary_DUV254_polygon) <- NULL
+```
+
+# Plot DUV254 single-parameter surrogate linear regression with upper and lower 90th percentile prediction values
+```{r}
+# Set plot boundaries in the data
+new_data_loginac_DUV254_dif <- subset(new_data_loginac_DUV254_dif, Delta_UV254 > 0)
+new_data_loginac_DUV254_dif <- subset(new_data_loginac_DUV254_dif, LRV > 0)
+
+# Change Censor_Scenario
+for (i in 1:nrow(new_data_loginac_DUV254_dif)){
+  if (new_data_loginac_DUV254_dif$DR_Exceeded[i] == "N"){
+    new_data_loginac_DUV254_dif$Censor_Scenario[i] <- "Uncensored"
+  } else{
+    new_data_loginac_DUV254_dif$Censor_Scenario[i] <- "Censored"
+  }
+}
+
+# Plot
+new_data_loginac_DUV254_dif_ΦX174 <- subset(new_data_loginac_DUV254_dif, Virus_Type == "ΦX174")
+loginac_DUV254_p90_plot_ΦX174 <- ggplot() + 
+  geom_polygon(data = boundary_DUV254_polygon, aes(x = Delta_UV254, y = Boundary), fill = "lightgrey",
+               linewidth = 1) + #90th Percentile Boundary Data
+  geom_point(data = new_data_loginac_DUV254_dif_ΦX174, aes(x = Delta_UV254, y = LRV, 
+                                                     shape = Virus_Type,
+                                                     fill = Virus_Type, alpha = Censor_Scenario),
+             color = "black", size = 7)+
+  geom_line(data = new_data_loginac_DUV254_dif, aes(x= Delta_UV254, y = p90_UV254), 
+            color = "black", linetype = "dashed", linewidth = 2)+
+  stat_cor(data = subset(new_data_loginac_DUV254_dif_ΦX174, Censor_Scenario == "Uncensored"),
+           aes(x = Delta_UV254, y = LRV,
+               label = paste(..rr.label..,..p.label.., sep = "~`,`~")),
+               label.x = 0.0025, label.y = 7.5, size = 10, show.legend = FALSE)+ # Add R-squared and p-value
+  stat_regline_equation(data = subset(new_data_loginac_DUV254_dif_ΦX174, Censor_Scenario == "Uncensored"), aes(x = Delta_UV254, y = LRV), 
+                        label.x = 0.0025, label.y = 7, 
+                        color = "black", size = 10) +
+  theme_classic()+
+  xlab(bquote(bold(ΔUV[254])))+
+  ylab(bquote(bold("ΦX174 Log Reduction")))+
+  labs(shape="Virus", fill ="Virus", alpha = "Censorship Classification")+ # Name legend by aesthetic
+  guides(color = "none")+ # Target the color legend for removal
+  scale_alpha_discrete(range = c(0.3, 1),
+                           labels = c("Censored", "Uncensored"))+
+  scale_fill_manual(values=c(`ΦX174`="#21918c"))+
+  scale_color_manual(values=c(`ΦX174`="#21918c"))+
+  scale_shape_manual(values = c(21))+  
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+  theme(text = element_text(size = 32, family = "sans"))+
+  theme(legend.position = "none")
+loginac_DUV254_p90_plot_ΦX174
+```
+
+#Create polygon of upper and lower 90th percentile prediction values for O3:TOC single-parameter surrogate linear regression
+```{r}
+# Subset data
+loginac_O3_TOC_polygon_top <- subset(new_data_loginac_O3_TOC_dif, O3_TOC < 0.5)
+loginac_O3_TOC_polygon_top <- loginac_O3_TOC_polygon_top[, c("O3_TOC", "p90_upr_O3_TOC")]
+loginac_O3_TOC_polygon_bottom <- subset(new_data_loginac_O3_TOC_dif, O3_TOC < 0.5)
+loginac_O3_TOC_polygon_bottom <- loginac_O3_TOC_polygon_bottom[, c("O3_TOC", "p90_lwr_O3_TOC")]
+
+# Order data by ΔUV254
+loginac_O3_TOC_polygon_top <- loginac_O3_TOC_polygon_top[order(loginac_O3_TOC_polygon_top$O3_TOC),] #least to greatest
+loginac_O3_TOC_polygon_bottom <- loginac_O3_TOC_polygon_bottom[order(-loginac_O3_TOC_polygon_bottom$O3_TOC),] #greatest to least
+
+# Remove negative ΔUV254 values
+loginac_O3_TOC_polygon_top <- subset(loginac_O3_TOC_polygon_top, O3_TOC > 0)
+loginac_O3_TOC_polygon_bottom <- subset(loginac_O3_TOC_polygon_bottom, O3_TOC > 0)
+
+# Rename boundary columns
+loginac_O3_TOC_polygon_top <- rename(loginac_O3_TOC_polygon_top, c('Boundary' = 'p90_upr_O3_TOC')) 
+loginac_O3_TOC_polygon_bottom <- rename(loginac_O3_TOC_polygon_bottom, c('Boundary' = 'p90_lwr_O3_TOC')) 
+
+# Create polygon boundary dataframe
+boundary_O3_TOC_polygon <- rbind(loginac_O3_TOC_polygon_top, loginac_O3_TOC_polygon_bottom)
+
+# Reset row names to default
+row.names(boundary_O3_TOC_polygon) <- NULL
+```
+
+# Plot O3:TOC single-parameter surrogate linear regression with upper and lower 90th percentile prediction values
+```{r}
+# Change Censor_Scenario
+for (i in 1:nrow(new_data_loginac_O3_TOC_dif)){
+  if (new_data_loginac_O3_TOC_dif$DR_Exceeded[i] == "N"){
+    new_data_loginac_O3_TOC_dif$Censor_Scenario[i] <- "Uncensored"
+  } else{
+    new_data_loginac_O3_TOC_dif$Censor_Scenario[i] <- "Censored"
+  }
+}
+
+# Plot 
+new_data_loginac_O3_TOC_dif_ΦX174 <- subset(new_data_loginac_O3_TOC_dif, Virus_Type == "ΦX174")
+loginac_O3_TOC_p90_plot_ΦX174 <- ggplot() + 
+  geom_polygon(data = boundary_O3_TOC_polygon, aes(x = O3_TOC, y = Boundary), fill = "lightgrey",
+               linewidth = 1) + # 90th Percentile Boundary Data
+  geom_point(data = new_data_loginac_O3_TOC_dif_ΦX174, aes(x = O3_TOC, y = LRV, shape = Virus_Type, 
+                                        fill = Virus_Type, alpha = Censor_Scenario), color = "black", size = 7)+
+  geom_line(data = new_data_loginac_O3_TOC_dif_ΦX174, aes(x = O3_TOC, y = p90_O3_TOC), color = "black", 
+            linetype = "dashed", linewidth = 2)+
+  stat_cor(data = subset(new_data_loginac_O3_TOC_dif_ΦX174, Censor_Scenario == "Uncensored"),
+           aes(x = O3_TOC, y = LRV,
+               label = paste(..rr.label..,..p.label.., sep = "~`,`~")),
+               label.x = 0.0025, label.y = 7.5, size = 10, show.legend = FALSE)+ # Add R-squared and p-value
+  stat_regline_equation(data = subset(new_data_loginac_O3_TOC_dif_ΦX174, Censor_Scenario == "Uncensored"), aes(x = O3_TOC, y = LRV), 
+                        label.x = 0.0025, label.y = 7, 
+                        color = "black", size = 10) +
+  theme_classic()+
+  xlab(bquote(bold(O[3]:TOC)))+
+  ylab(bquote(bold("Virus Log Reduction")))+
+  labs(shape="Virus", fill ="Virus", alpha = "Censorship Classification")+ # Name legend by aesthetic
+  guides(color = "none")+ # Target the color legend for removal
+  scale_alpha_discrete(range = c(0.3, 1),
+                           labels = c("Censored", "Uncensored"))+
+  scale_fill_manual(values=c(`ΦX174`="#21918c"))+
+  scale_color_manual(values=c(`ΦX174`="#21918c"))+
+  scale_shape_manual(values = c(21))+  
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+  theme(text = element_text(size = 32, family = "sans"))+
+  theme(legend.position = "none")
+loginac_O3_TOC_p90_plot_ΦX174
+```
+
+# Make combo ΦX174 single-parameter surrogate linear regression with upper and lower 90th percentile prediction values plot
+```{r}
+# Add plot labels
+labeled_loginac_DUV254_p90_plot_ΦX174 <- arrangeGrob(loginac_DUV254_p90_plot_ΦX174, top = textGrob("(A)", x = unit(0, "npc"), y = unit(1, "npc"), just = c("left", "top"), gp = gpar(fontsize = 40, fontface = "bold", fontfamily = "sans")))
+labeled_loginac_O3_TOC_p90_plot_ΦX174 <- arrangeGrob(loginac_O3_TOC_p90_plot_ΦX174, top = textGrob("(B)", x = unit(0, "npc"), y = unit(1, "npc"), just = c("left", "top"), gp = gpar(fontsize = 40, fontface = "bold", fontfamily = "sans")))
+
+# Combine plot in a grid
+gridplot_singlepar_90th_percentile_model_ΦX174 <- grid.arrange(arrangeGrob(labeled_loginac_DUV254_p90_plot_ΦX174, labeled_loginac_O3_TOC_p90_plot_ΦX174, ncol = 2), heights = c(10, 0), widths = c(24,1)) 
+
+ggsave("Figure 4.png", plot = gridplot_singlepar_90th_percentile_model_ΦX174, scale = 1, width = 18, height = 10, units = "in", dpi = 600)
+```
+
+# Extracted Data Analysis____________________________________________________________________________
+# Rename DR_Exceeded to appropriate censor terms in extracted data
+```{r}
+# Change Censor_Scenario
+for (i in 1:nrow(Extracted_Data)){
+  if (!is.na(Extracted_Data$DR_Exceeded[i])) {
+    if (Extracted_Data$DR_Exceeded[i] == "N"){
+    Extracted_Data$DR_Exceeded[i] = "Uncensored"
+  } else if (Extracted_Data$DR_Exceeded[i] == "Y"){
+    Extracted_Data$DR_Exceeded[i] = "Censored"
+  }
+  }
+}
+```
+
+# Plot extracted data with the experimental data
+```{r}
+# 1. Calculate counts for each group
+Master_with_counts_paper_ID <- Extracted_Data %>%
+  add_count(`Paper ID`) # 'n' column now contains counts for each group
+
+# 2. Combine group and count for legend label
+Master_with_counts_paper_ID <- Master_with_counts_paper_ID %>%
+  mutate(group_with_count = paste0(`Paper ID`, " [n = ", n, "]"))
+
+# 3. Create the scatter plot with counts in the legend
+Fig5 <- ggplot(Master_with_counts_paper_ID, aes(x= `O3_TOC`, y = LRV, alpha = DR_Exceeded)) +
+  geom_point(aes(fill = group_with_count), shape = 21, color = "black", stroke = 1, size = 8)+
+  theme_classic()+
+  xlab(bquote(bold(O[3]:TOC)))+
+  ylab(bquote(bold("Log Reduction")))+
+  xlim(0, 1.5)+
+  guides(alpha = "none")+ # Target the alpha legend for removal
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+  theme(legend.title = element_blank())+
+  scale_alpha_discrete(range = c(0.3, 1),
+                           labels = c("Uncensored","Censored"))+ #alpha values range between 0.3 - 1
+  scale_fill_viridis_d()+ # Colourblind-safe fill colors
+  theme(legend.position = c(0.7, 0.15))+
+  theme(
+    # Add a black border around the entire legend box
+    legend.box.background = element_rect(color = "black", linewidth = 1),
+    # Set the main legend background to blank to avoid overlap
+    legend.background = element_blank(),
+    # Add a small margin around the box so it does not cut off text and symbols
+    legend.box.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+  )+
+  theme(text = element_text(size = 32, family = "sans"))+
+  theme(legend.text = element_text(size = 24))
+Fig5
+
+ggsave("Figure 5.png", plot = Fig5, scale = 1, width = 10, height = 10, units = "in", dpi = 600)
+```
+
+# Plot MS2 and T4 Ozone Residual by O3:TOC_______________________________________
+```{r}
+ozone_residual_sample_MS2 <- subset(ozone_residual_sample, Virus_Type == "MS2")
+
+# Plot
+ozone_residual_plot_MS2 <- ggplot(ozone_residual_sample_MS2, aes(x= Timepoint, y = Ozone_Residual, group = interaction(Sample_Date, O3_TOC))) +
+  geom_line(aes(color = factor(O3_TOC)), linewidth = 1)+
+  geom_point(aes(fill = factor(O3_TOC)), shape = 21, color = "black", stroke = 1, size = 7)+
+  theme_classic()+
+  xlab("Time [s]")+
+  ylab("Ozone Residual [mg/L]")+
+  theme(axis.title.x=element_text(face="bold"))+
+  theme(axis.title.y=element_text(face="bold"))+
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+  scale_fill_manual(values=c(`0.1`="#21918c", `0.3` = "#440154", `0.5`= "#fde725"))+
+  scale_color_manual(values=c(`0.1`="#21918c", `0.3` = "#440154", `0.5`= "#fde725"))+
+  theme(legend.position = c(0.8, 0.75))+
+  theme(
+    # Add a black border around the entire legend box
+    legend.box.background = element_rect(color = "black", linewidth = 1),
+    # Set the main legend background to blank to avoid overlap
+    legend.background = element_blank(),
+    # Add a small margin around the box so it does not cut off text and symbols
+    legend.box.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+  )+
+  theme(text = element_text(size = 32, family = "sans"))+ #serif = Times New Roman
+  theme(legend.text = element_text(size = 32))+
+  theme(legend.title=element_blank())
+ozone_residual_plot_MS2
+```
+
+```{r}
+ozone_residual_sample_T4 <- subset(ozone_residual_sample, Virus_Type == "T4")
+
+# Plot
+ozone_residual_plot_T4 <- ggplot(ozone_residual_sample_T4, aes(x= Timepoint, y = Ozone_Residual, group = interaction(Sample_Date, O3_TOC))) +
+  geom_line(aes(color = factor(O3_TOC)), linewidth = 1)+
+  geom_point(aes(fill = factor(O3_TOC)), shape = 21, color = "black", stroke = 1, size = 7)+
+  theme_classic()+
+  xlab("Time [s]")+
+  ylab("Ozone Residual [mg/L]")+
+  theme(axis.title.x=element_text(face="bold"))+
+  theme(axis.title.y=element_text(face="bold"))+
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+  scale_fill_manual(values=c(`0.1`="#21918c", `0.3` = "#440154", `0.5`= "#fde725"))+
+  scale_color_manual(values=c(`0.1`="#21918c", `0.3` = "#440154", `0.5`= "#fde725"))+
+  theme(legend.position = c(0.8, 0.75))+
+  theme(
+    #Add a black border around the entire legend box
+    legend.box.background = element_rect(color = "black", linewidth = 1),
+    #Set the main legend background to blank to avoid overlap
+    legend.background = element_blank(),
+    #Add a small margin around the box so it does not cut off text and symbols
+    legend.box.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5, unit = "pt")
+  )+
+  theme(text = element_text(size = 32, family = "sans"))+ #serif = Times New Roman
+  theme(legend.text = element_text(size = 32))+
+  theme(legend.title=element_blank())
+ozone_residual_plot_T4
+```
+
+# Make combo plot
+```{r}
+# Add plot labels
+labeled_ozone_residual_MS2 <- arrangeGrob(ozone_residual_plot_MS2, top = textGrob("(A)", x = unit(0, "npc"), y = unit(1, "npc"), just = c("left", "top"), gp = gpar(fontsize = 40, fontface = "bold", fontfamily = "sans")))
+labeled_ozone_residual_T4 <- arrangeGrob(ozone_residual_plot_T4, top = textGrob("(B)", x = unit(0, "npc"), y = unit(1, "npc"), just = c("left", "top"), gp = gpar(fontsize = 40, fontface = "bold", fontfamily = "sans")))
+
+# Combine plot in a grid
+gridplot_labeled_ozone_residual <- grid.arrange(arrangeGrob(labeled_ozone_residual_MS2, labeled_ozone_residual_T4, ncol = 2), heights = c(10, 0), widths = c(24,1)) 
+
+ggsave("Figure S4.png", plot = gridplot_labeled_ozone_residual, scale = 1, width = 14, height = 7, units = "in", dpi = 600)
+```
+
+# Particle shielding Experiment Data_________________________________________________________________
+# Average Particle Shielding LRV Barplot
+```{r}
+AVG_MS2_bar_plot <- ggplot(Prelim_Master_Bar, aes(x = Sample_Type, y = Average_LRV, fill = Sample_Type)) +
+  geom_col(colour  = 'black', linewidth = 0.75)+
+  geom_errorbar(aes(ymin = Average_LRV - Average_StD, ymax = Average_LRV + Average_StD),
+                width = 0.5, linewidth = 1)+
+  theme_classic()+
+  xlab(bquote(bold("Filter Status")))+
+  ylab(bquote(bold("Average MS2 Log Reduction")))+
+  scale_fill_manual(values=c(`Filtered`="#21918c", `Unfiltered` = "#440154"))+
+  theme(axis.text.x=element_text(hjust = 0.5, vjust= 1, color="black"))+
+  theme(axis.text.y=element_text(color="black"))+
+  theme(legend.title = element_blank())+
+  theme(legend.position = "none")+
+  theme(text = element_text(size = 24, family = "sans"))
+AVG_MS2_bar_plot
+
+ggsave("Figure S5.png", plot = AVG_MS2_bar_plot, scale = 1, width = 6, height = 6, units = "in", dpi = 600)
+```
+
+# Stat Tests for Particle Shielding Experiments
+```{r}
+# Q-Q Plots______________________________________________________________________
+# Subset LRV Data
+filtered <- Prelim_Master_Stat$`Filtered LRV`
+unfiltered <- Prelim_Master_Stat$`Unfiltered LRV`
+
+# Plot Q-Q Plots
+par(mfrow = c(1, 2)) #Tells R to place multiple plots in a single canvas, arranged in a grid of 1 row and 2 columns
+
+# Filtered Data Q-Q Plot (Seems normal)
+qqnorm(filtered, main = "Filtered LRV")
+qqline(filtered, col = "maroon", lwd = 2)
+
+# Unfiltered Data Q-Q Plot (Seems bimodal)
+qqnorm(unfiltered, main = "Unfiltered LRV")
+qqline(unfiltered, col = "skyblue", lwd = 2)
+
+# Density Plots__________________________________________________________________
+filtered_density <- ggplot(Prelim_Master_Stat, aes(x = `Filtered LRV`)) +
+  geom_density(fill = "maroon", alpha = 0.5) +
+  labs(title = "Density Plot of Filtered LRV", x = "LRV", y = "Density") +
+  theme_minimal()
+filtered_density
+
+unfiltered_density <- ggplot(Prelim_Master_Stat, aes(x = `Unfiltered LRV`)) +
+  geom_density(fill = "skyblue", alpha = 0.5) +
+  labs(title = "Density Plot of Unfiltered LRV", x = "LRV", y = "Density") +
+  theme_minimal()
+unfiltered_density
+ 
+# Shapiro–Wilk normality test____________________________________________________ 
+shapiro.test(filtered)
+shapiro.test(unfiltered)
+
+# Interpretation Notes
+# Null Hypothesis (H₀): The data is normally distributed.
+# p > 0.05: Accept H₀- assume normality
+# p < 0.05: Reject H₀- data departs significantly from normality
+# Note: The test is sensitive to sample size. Large datasets may flag minor, trivial departures as significant (p < 0.05), so it is best paired with a Q-Q plot or density plot.
+
+# Apply shapiro.test to the LRV split by sample_date
+tapply(Prelim_Master_Stat$`Filtered LRV`, Prelim_Master_Stat$Sample_Date, shapiro.test)
+tapply(Prelim_Master_Stat$`Unfiltered LRV`, Prelim_Master_Stat$Sample_Date, shapiro.test)
+```
+
+# Paired T-test for the Particle Shielding Experiments
+```{r}
+tests <- split(Prelim_Master_Stat, Prelim_Master_Stat$Timepoint_ID)
+
+lapply(tests, function(x) {
+  t.test(
+    x$`Unfiltered LRV`,
+    x$`Filtered LRV`,
+    paired = TRUE,
+    Otherernative = "two.sided"
+  )
+})
+```
+
+# Non-Mixed Analysis with ΦX174 Data_________________________________________________________________
+```{r}
+# Factor non-continuous variables
+loginac_DUV254_dif$Sample_Date <- as.Date(loginac_DUV254_dif$Sample_Date, format = "%m/%d/%Y")
+loginac_DUV254_dif$Replicate <- factor(loginac_DUV254_dif$Replicate)
+loginac_DUV254_dif$DR_Exceeded <- factor(loginac_DUV254_dif$DR_Exceeded)
+loginac_DUV254_dif$Virus_Type <- as.factor(loginac_DUV254_dif$Virus_Type)
+
+run_subset <- function(X, y, nvmax = 10, nbest = 4) {
+  n <- length(y)
+  
+  regfit <- regsubsets(x = X, y = y, nvmax = nvmax,
+  method = "exhaustive", nbest = nbest, really.big = TRUE)
+  regsum <- summary(regfit)
+
+  # regsum$which is a logical inclusion matrix from regsubsets:
+  #   - rows = candidate subset models
+  #   - cols = predictors (TRUE if that predictor is in the subset)
+  # k_sel counts how many predictors are included in each subset (since X was built with -1, there is NO intercept column here)
+  k_sel  <- apply(regsum$which, 1, sum)
+
+  # rss is the residual sum of squares for each subset model (same row order as regsum$which)
+  rss    <- regsum$rss
+
+  # sigma2 is the estimated residual variance for each subset:
+  # sigma^2_hat = RSS / n  (MLE version used for AIC consistency)
+  sigma2 <- rss / n
+
+  # logLik_approx is the Gaussian log-likelihood for each subset model evaluated at MLEs:
+  #   log L = -n/2 * [ log(2*pi) + 1 + log(sigma^2_hat) ]
+  # This is the same form used under the hood by AIC(lm) for Gaussian errors.
+  logLik_approx <- -n/2 * (log(2*pi) + 1 + log(sigma2))
+
+  # k_aic is the parameter count used in AIC's penalty term, aligned with AIC(lm):
+  #   - Our X had NO intercept (we used -1), so k_sel counts ONLY slopes.
+  #   - AIC needs (#betas INCLUDING intercept) + 1 for sigma^2.
+  #   - Therefore: k_aic = k_sel + 1 (conceptual intercept) + 1 (sigma^2) = k_sel + 2
+  k_aic <- k_sel + 2L
+
+  # AIC for each subset (lower is better):
+  #   AIC = -2 * log L + 2 * k
+  # Using logLik_approx and k_aic defined above ensures results are on the same scale as AIC(lm).
+  AIC   <- -2*logLik_approx + 2*k_aic
+
+  # AICc (e.g. for smaller datasets, this is usually preferred)
+  denom <- pmax(1, n - k_aic - 1)
+  AICc  <- AIC + (2 * k_aic * (k_aic + 1)) / denom
+
+  # Inclusion matrix 
+  which_mat <- regsum$which
+  which_df <- as.data.frame(which_mat * 1L, check.names = FALSE)
+
+  # Predictor list
+  pred_list <- apply(which_mat, 1, function(row)
+    if (!any(row)) "" else paste(colnames(which_mat)[row], collapse = " + "))
+  # Metrics table
+  stats_df <- data.frame(
+    Model_Size = k_sel,
+    R2         = regsum$rsq,
+    Adj_R2     = regsum$adjr2,
+    Cp         = regsum$cp,
+    BIC        = regsum$bic,
+    RSS        = rss,
+    AIC        = AIC,
+    AICc       = AICc,
+    check.names = FALSE
+    )
+
+  # Combined = metrics + inclusion + predictors
+  combined_df <- cbind(stats_df, which_df, Predictors = pred_list)
+  rownames(combined_df) <- NULL
+  combined_df
+  }
+
+  # Build design matrices______________________
+  X_noVirus <- model.matrix(
+    LRV ~ O3_TOC + Delta_UV254 + NO2 + NO3 + 
+      pH + Turbidity + Total_Alkalinity + Conductivity - 1,
+    data = loginac_DUV254_dif
+    )
+
+  X_withVirus <- model.matrix(
+    LRV ~ O3_TOC + Delta_UV254 + NO2 + NO3 +
+      pH + Turbidity + Total_Alkalinity + Conductivity + Virus_Type - 1,
+    data = loginac_DUV254_dif
+    )
+
+  y <- loginac_DUV254_dif$LRV
+
+  # ΦX174 Surrogate Only
+  df_phi <- subset(loginac_DUV254_dif, Virus_Type == "ΦX174" & Delta_UV254 > 0 & DR_Exceeded == "N")
+  X_phi <- model.matrix(
+    LRV ~ O3_TOC + Delta_UV254 + NO2 + NO3 +
+      pH + Turbidity + Total_Alkalinity + Conductivity - 1,
+    data = df_phi
+    )
+  y_phi <- df_phi$LRV
+
+  # --- Run subset vetting for both specs ---
+  combined_noVirus  <- run_subset(X_noVirus, y)
+  combined_withVirus <- run_subset(X_withVirus, y)
+  combined_phi <- run_subset(X_phi, y_phi)
+
+  # --- Write ONLY the Combined sheets to Excel ---
+  write.xlsx(
+    x = list(
+      Combined_NoVirus   = combined_noVirus,
+      Combined_WithVirus = combined_withVirus,
+      PhiX174_Results    = combined_phi
+    ),
+    file   = "model_selection_results.xlsx",
+    numFmt = "0.####################"
+  )
+```
